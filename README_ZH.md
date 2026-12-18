@@ -60,9 +60,13 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 powershell -ExecutionPolicy Bypass -File test_verify.ps1
 ```
 
-## 已知边界（Windows UIPI）
+## 管理员权限窗口支持（Windows UIPI）
 
-当当前焦点位于**以管理员身份运行**的窗口（如管理员终端、任务管理器）时，Windows UIPI 安全机制会阻止普通权限钩子拦截该窗口下的按键或最小化该窗口。如需在管理员窗口下也生效，右键以管理员身份运行 `PrimaryDesktopOnly.exe`（或直接双击托盘图标）。
+当你常用的软件（如 VMware Workstation、管理员终端、任务管理器、部分 IDE）以**管理员身份运行**时，Windows UIPI 安全机制会阻止普通权限进程拦截其按键或最小化这些窗口。
+
+**内置一键解决方案（v1.1.0+）：**
+1. 右键托盘图标，点击「**以管理员身份重启（支持管理员窗口）**」。
+2. 在管理员模式下勾选「**开机自动启动（管理员免弹窗）**」，程序会自动创建无电池限制、无 72 小时超时的 Windows 计划任务（`HighestAvailable`），以后每次开机登录均静默以管理员权限启动，**无 UAC 弹窗**。
 
 ## 开源协议
 

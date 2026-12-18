@@ -61,9 +61,13 @@ On a dual-monitor Windows machine, you can run the real `SendInput` `Win + D` ve
 powershell -ExecutionPolicy Bypass -File test_verify.ps1
 ```
 
-## Known Limitation (Windows UIPI)
+## Elevated Windows (Windows UIPI)
 
-When the currently focused window is running **as Administrator** (e.g., elevated Terminal or Task Manager), Windows UIPI prevents a standard-privilege keyboard hook from intercepting keystrokes or minimizing that elevated window. If you need `Win + D` interception while an elevated window has focus, run `PrimaryDesktopOnly.exe` as Administrator (or double-click its tray icon).
+When the focused window (or a window on the primary monitor, such as VMware Workstation, elevated Terminal, or Task Manager) runs **as Administrator**, Windows UIPI blocks standard-privilege keyboard hooks and `ShowWindowAsync` calls.
+
+**Built-in solution (v1.1.0+):**
+1. Right-click the tray icon and choose **Restart as Administrator**.
+2. Once running as Administrator, check **Start with Windows (Elevated, no UAC prompt)** — it registers a Windows Task Scheduler logon task (`RunLevel=HighestAvailable`, no battery restriction, no 72-hour timeout) so every reboot starts elevated silently without UAC prompts.
 
 ## License
 

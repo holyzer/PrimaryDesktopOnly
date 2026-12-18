@@ -5,6 +5,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -28,6 +29,7 @@ namespace PrimaryDesktopOnly
         public const int WM_SYSKEYUP = 0x0105;
         public const int WM_APP = 0x8000;
         public const int WM_TOGGLE_PRIMARY_DESKTOP = WM_APP + 101;
+        public const int WM_REHOOK = WM_APP + 102;
 
         public const int VK_SHIFT = 0x10;
         public const int VK_CONTROL = 0x11;
@@ -407,6 +409,11 @@ namespace PrimaryDesktopOnly
             Mode = initialMode;
         }
 
+        public void ClearCachedStates()
+        {
+            _monitorStates.Clear();
+        }
+
         public List<WindowSnapshot> EnumerateEligibleWindows(bool includeProcessName = false)
         {
             var result = new List<WindowSnapshot>();
@@ -740,10 +747,12 @@ namespace PrimaryDesktopOnly
     internal sealed class MessageWindow : NativeWindow, IDisposable
     {
         private readonly Action _onToggle;
+        private readonly Action _onRehook;
 
-        public MessageWindow(Action onToggle)
+        public MessageWindow(Action onToggle, Action onRehook)
         {
             _onToggle = onToggle;
+            _onRehook = onRehook;
             var cp = new CreateParams
             {
                 Caption = "PrimaryDesktopOnly_MsgWnd",
@@ -758,6 +767,11 @@ namespace PrimaryDesktopOnly
             if (m.Msg == NativeMethods.WM_TOGGLE_PRIMARY_DESKTOP)
             {
                 _onToggle();
+                return;
+            }
+            if (m.Msg == NativeMethods.WM_REHOOK)
+            {
+                if (_onRehook != null) _onRehook();
                 return;
             }
             base.WndProc(ref m);
@@ -783,6 +797,7 @@ namespace PrimaryDesktopOnly
         private bool _lWinDown;
         private bool _rWinDown;
         private bool _dIntercepted;
+        private int _dInterceptedTick;
         private bool _suppressWinMenu;
 
         public bool Enabled { get; set; }
@@ -846,10 +861,14 @@ namespace PrimaryDesktopOnly
                     else if (isUp)
                     {
                         _lWinDown = false;
-                        if (_suppressWinMenu && !_rWinDown)
+                        if (!_rWinDown)
                         {
-                            _suppressWinMenu = false;
-                            SendMenuMaskKey();
+                            _dIntercepted = false;
+                            if (_suppressWinMenu)
+                            {
+                                _suppressWinMenu = false;
+                                SendMenuMaskKey();
+                            }
                         }
                     }
                 }
@@ -859,10 +878,14 @@ namespace PrimaryDesktopOnly
                     else if (isUp)
                     {
                         _rWinDown = false;
-                        if (_suppressWinMenu && !_lWinDown)
+                        if (!_lWinDown)
                         {
-                            _suppressWinMenu = false;
-                            SendMenuMaskKey();
+                            _dIntercepted = false;
+                            if (_suppressWinMenu)
+                            {
+                                _suppressWinMenu = false;
+                                SendMenuMaskKey();
+                            }
                         }
                     }
                 }
@@ -887,9 +910,12 @@ namespace PrimaryDesktopOnly
 
                         if (winDown && !ctrlDown && !altDown && !shiftDown)
                         {
-                            if (!_dIntercepted)
+                            // Timeout guard prevents stuck _dIntercepted if a previous KEYUP was swallowed by UAC/VM/lock screen.
+                            bool staleIntercept = _dIntercepted && unchecked((uint)(Environment.TickCount - _dInterceptedTick)) > 600u;
+                            if (!_dIntercepted || staleIntercept)
                             {
                                 _dIntercepted = true;
+                                _dInterceptedTick = Environment.TickCount;
                                 _suppressWinMenu = true;
                                 NativeMethods.PostMessage(_targetMsgHwnd, NativeMethods.WM_TOGGLE_PRIMARY_DESKTOP, IntPtr.Zero, IntPtr.Zero);
                                 DiagLog.Write("INTERCEPTED Win+D -> posted toggle");
@@ -933,9 +959,50 @@ namespace PrimaryDesktopOnly
         }
     }
 
+    internal static class ElevationHelper
+    {
+        public static bool IsAdministrator()
+        {
+            try
+            {
+                using (WindowsIdentity id = WindowsIdentity.GetCurrent())
+                {
+                    var principal = new WindowsPrincipal(id);
+                    return principal.IsInRole(WindowsBuiltInRole.Administrator);
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool RestartAsAdministrator()
+        {
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = Application.ExecutablePath,
+                    Arguments = "--wait-mutex",
+                    UseShellExecute = true,
+                    Verb = "runas",
+                    WorkingDirectory = Path.GetDirectoryName(Application.ExecutablePath) ?? string.Empty
+                };
+                Process.Start(psi);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+    }
+
     internal static class StartupHelper
     {
         private const string ShortcutName = "PrimaryDesktopOnly.lnk";
+        private const string ScheduledTaskName = "PrimaryDesktopOnly";
 
         public static string GetShortcutPath()
         {
@@ -943,25 +1010,113 @@ namespace PrimaryDesktopOnly
             return Path.Combine(startupDir, ShortcutName);
         }
 
-        public static bool IsAutoStartEnabled()
+        public static bool IsScheduledTaskEnabled()
         {
-            return File.Exists(GetShortcutPath());
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "schtasks.exe",
+                    Arguments = "/Query /TN \"" + ScheduledTaskName + "\"",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                using (var p = Process.Start(psi))
+                {
+                    if (p == null) return false;
+                    p.WaitForExit(3000);
+                    return p.ExitCode == 0;
+                }
+            }
+            catch
+            {
+                return false;
+            }
         }
 
-        public static void SetAutoStart(bool enable)
+        public static bool IsAutoStartEnabled()
+        {
+            return IsScheduledTaskEnabled() || File.Exists(GetShortcutPath());
+        }
+
+        private static bool RunSchtasks(string arguments)
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = "schtasks.exe",
+                Arguments = arguments,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            using (var p = Process.Start(psi))
+            {
+                if (p == null) return false;
+                p.WaitForExit(5000);
+                return p.ExitCode == 0;
+            }
+        }
+
+        public static void SetAutoStart(bool enable, bool preferElevatedTask)
         {
             string lnkPath = GetShortcutPath();
             if (!enable)
             {
-                if (File.Exists(lnkPath))
+                if (File.Exists(lnkPath)) File.Delete(lnkPath);
+                if (IsScheduledTaskEnabled())
                 {
-                    File.Delete(lnkPath);
+                    RunSchtasks("/Delete /TN \"" + ScheduledTaskName + "\" /F");
                 }
                 return;
             }
 
             string exePath = Application.ExecutablePath;
             string workDir = Path.GetDirectoryName(exePath) ?? string.Empty;
+            if (preferElevatedTask && ElevationHelper.IsAdministrator())
+            {
+                // Create a UAC-free elevated logon task with no battery restriction and no 72h execution limit.
+                string userId = WindowsIdentity.GetCurrent().Name;
+                string escapedExe = System.Security.SecurityElement.Escape(exePath);
+                string escapedDir = System.Security.SecurityElement.Escape(workDir);
+                string escapedUser = System.Security.SecurityElement.Escape(userId);
+
+                string xml =
+                    "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n" +
+                    "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n" +
+                    "  <RegistrationInfo><Description>PrimaryDesktopOnly elevated logon task</Description></RegistrationInfo>\r\n" +
+                    "  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>" + escapedUser + "</UserId></LogonTrigger></Triggers>\r\n" +
+                    "  <Principals><Principal id=\"Author\"><UserId>" + escapedUser + "</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>\r\n" +
+                    "  <Settings>\r\n" +
+                    "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n" +
+                    "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n" +
+                    "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n" +
+                    "    <AllowHardTerminate>true</AllowHardTerminate>\r\n" +
+                    "    <StartWhenAvailable>true</StartWhenAvailable>\r\n" +
+                    "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n" +
+                    "    <Priority>7</Priority>\r\n" +
+                    "  </Settings>\r\n" +
+                    "  <Actions Context=\"Author\"><Exec><Command>\"" + escapedExe + "\"</Command><WorkingDirectory>" + escapedDir + "</WorkingDirectory></Exec></Actions>\r\n" +
+                    "</Task>";
+
+                string tempXml = Path.Combine(Path.GetTempPath(), "PrimaryDesktopOnly_task.xml");
+                try
+                {
+                    File.WriteAllText(tempXml, xml, Encoding.Unicode);
+                    string args = string.Format("/Create /TN \"{0}\" /XML \"{1}\" /F", ScheduledTaskName, tempXml);
+                    if (RunSchtasks(args))
+                    {
+                        if (File.Exists(lnkPath)) File.Delete(lnkPath);
+                        return;
+                    }
+                }
+                finally
+                {
+                    try { if (File.Exists(tempXml)) File.Delete(tempXml); } catch { }
+                }
+            }
 
             Type shellType = Type.GetTypeFromProgID("WScript.Shell");
             if (shellType == null) return;
@@ -1006,15 +1161,24 @@ namespace PrimaryDesktopOnly
         private readonly Icon _activeIcon;
         private readonly Icon _pausedIcon;
 
+        private readonly bool _isAdmin;
+
         public TrayAppContext()
         {
+            _isAdmin = ElevationHelper.IsAdministrator();
             TargetMonitorMode savedMode = AppConfig.LoadMode();
             _controller = new PrimaryDesktopController(savedMode);
-            _msgWindow = new MessageWindow(() =>
-            {
-                string res = _controller.ToggleTargetDesktop();
-                DiagLog.Write("Toggle result: {0}", res);
-            });
+            _msgWindow = new MessageWindow(
+                () =>
+                {
+                    string res = _controller.ToggleTargetDesktop();
+                    DiagLog.Write("Toggle result: {0}", res);
+                },
+                () =>
+                {
+                    _hook.Install();
+                    DiagLog.Write("Rehooked on UI thread");
+                });
             _hook = new WinDKeyboardHook(_msgWindow.Handle);
 
             _activeIcon = CreateMonitorIcon(true);
@@ -1051,7 +1215,7 @@ namespace PrimaryDesktopOnly
                 UpdateTooltip();
             };
 
-            _autoStartItem = new ToolStripMenuItem("开机自动启动")
+            _autoStartItem = new ToolStripMenuItem(_isAdmin ? "开机自动启动（管理员免弹窗）" : "开机自动启动")
             {
                 Checked = StartupHelper.IsAutoStartEnabled(),
                 CheckOnClick = true
@@ -1060,12 +1224,22 @@ namespace PrimaryDesktopOnly
             {
                 try
                 {
-                    StartupHelper.SetAutoStart(_autoStartItem.Checked);
+                    StartupHelper.SetAutoStart(_autoStartItem.Checked, _isAdmin);
                 }
                 catch (Exception ex)
                 {
                     MessageBox.Show("设置开机自启失败：" + ex.Message, "PrimaryDesktopOnly", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     _autoStartItem.Checked = StartupHelper.IsAutoStartEnabled();
+                }
+            };
+
+            var elevateItem = new ToolStripMenuItem(_isAdmin ? "已以管理员身份运行 ✓" : "以管理员身份重启（支持管理员窗口）");
+            elevateItem.Enabled = !_isAdmin;
+            elevateItem.Click += (s, e) =>
+            {
+                if (ElevationHelper.RestartAsAdministrator())
+                {
+                    ExitThread();
                 }
             };
 
@@ -1080,6 +1254,7 @@ namespace PrimaryDesktopOnly
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(_enableItem);
             menu.Items.Add(_autoStartItem);
+            menu.Items.Add(elevateItem);
             menu.Items.Add(rehookItem);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(exitItem);
@@ -1096,6 +1271,8 @@ namespace PrimaryDesktopOnly
             UpdateTooltip();
 
             SystemEvents.SessionSwitch += OnSessionSwitch;
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
+            SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
         }
 
         private void SetMode(TargetMonitorMode mode)
@@ -1115,9 +1292,10 @@ namespace PrimaryDesktopOnly
 
         private void UpdateTooltip()
         {
+            string adminTag = _isAdmin ? "[管理员]" : string.Empty;
             if (!_hook.Enabled)
             {
-                _trayIcon.Text = "PrimaryDesktopOnly - 已暂停";
+                _trayIcon.Text = string.Format("PrimaryDesktopOnly{0} - 已暂停", adminTag);
                 return;
             }
 
@@ -1134,16 +1312,30 @@ namespace PrimaryDesktopOnly
                     modeLabel = "仅主屏";
                     break;
             }
-            _trayIcon.Text = string.Format("PrimaryDesktopOnly - {0} (运行中)", modeLabel);
+            _trayIcon.Text = string.Format("PrimaryDesktopOnly{0} - {1}", adminTag, modeLabel);
         }
 
         private void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
         {
             _hook.ResetKeyStates();
-            if (e.Reason == SessionSwitchReason.SessionUnlock)
+            if (e.Reason == SessionSwitchReason.SessionUnlock && _msgWindow.Handle != IntPtr.Zero)
             {
-                _hook.Install();
+                NativeMethods.PostMessage(_msgWindow.Handle, NativeMethods.WM_REHOOK, IntPtr.Zero, IntPtr.Zero);
             }
+        }
+
+        private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+        {
+            _hook.ResetKeyStates();
+            if (e.Mode == PowerModes.Resume && _msgWindow.Handle != IntPtr.Zero)
+            {
+                NativeMethods.PostMessage(_msgWindow.Handle, NativeMethods.WM_REHOOK, IntPtr.Zero, IntPtr.Zero);
+            }
+        }
+
+        private void OnDisplaySettingsChanged(object sender, EventArgs e)
+        {
+            _controller.ClearCachedStates();
         }
 
         private static Icon CreateMonitorIcon(bool active)
@@ -1204,6 +1396,8 @@ namespace PrimaryDesktopOnly
         protected override void ExitThreadCore()
         {
             SystemEvents.SessionSwitch -= OnSessionSwitch;
+            SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+            SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
             _trayIcon.Visible = false;
             _trayIcon.Dispose();
             _hook.Dispose();
@@ -1244,13 +1438,13 @@ namespace PrimaryDesktopOnly
                 }
                 if (cmd == "--enable-autostart")
                 {
-                    StartupHelper.SetAutoStart(true);
-                    Console.WriteLine("AutoStart enabled: " + StartupHelper.GetShortcutPath());
+                    StartupHelper.SetAutoStart(true, ElevationHelper.IsAdministrator());
+                    Console.WriteLine("AutoStart enabled (elevatedTask={0}).", StartupHelper.IsScheduledTaskEnabled());
                     return 0;
                 }
                 if (cmd == "--disable-autostart")
                 {
-                    StartupHelper.SetAutoStart(false);
+                    StartupHelper.SetAutoStart(false, false);
                     Console.WriteLine("AutoStart disabled.");
                     return 0;
                 }
@@ -1260,14 +1454,26 @@ namespace PrimaryDesktopOnly
                 }
             }
 
-            bool createdNew;
-            using (var mutex = new Mutex(true, MutexName, out createdNew))
+            bool waitMutex = (args.Length > 0 && args[0].Trim().ToLowerInvariant() == "--wait-mutex");
+            Mutex mutex = null;
+            bool createdNew = false;
+            int attempts = waitMutex ? 25 : 1;
+            for (int i = 0; i < attempts; i++)
             {
-                if (!createdNew)
-                {
-                    return 0;
-                }
+                mutex = new Mutex(true, MutexName, out createdNew);
+                if (createdNew) break;
+                mutex.Dispose();
+                mutex = null;
+                if (i + 1 < attempts) Thread.Sleep(150);
+            }
 
+            if (!createdNew || mutex == null)
+            {
+                return 0;
+            }
+
+            using (mutex)
+            {
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 Application.Run(new TrayAppContext());
